@@ -45,21 +45,69 @@ async function readInvitation() {
     return details;
   } catch { return null; }
 }
-// On the public repository the recording is sealed separately from the address.
-// Opening the envelope never has to wait for the music download.
+// Decrypt one authenticated block at a time, so the first seconds can play
+// before the whole song arrives. The download never contains the invitation key.
+async function* musicBlocks(response,key) {
+  const reader=response.body.getReader();
+  const blockSize=32768+12+16; // ciphertext plus the nonce and authentication tag
+  let rest=new Uint8Array(0), index=0;
+  while(true) {
+    const {value,done}=await reader.read();
+    if(value) {
+      const joined=new Uint8Array(rest.length+value.length);
+      joined.set(rest);
+      joined.set(value,rest.length);
+      rest=joined;
+    }
+    while(rest.length>=blockSize || (done && rest.length)) {
+      const block=rest.subarray(0,blockSize);
+      rest=rest.subarray(block.length);
+      const additionalData=new TextEncoder().encode(String(index++));
+      yield await crypto.subtle.decrypt({name:'AES-GCM',iv:block.slice(0,12),additionalData},key,block.subarray(12));
+    }
+    if(done) return;
+  }
+}
+
+// Safari offers ManagedMediaSource on recent iPhones. Older players can
+// still use the decrypted recording as a normal, local audio file.
 async function prepareMusic(file,key) {
   retryMusic=null;
+  const type='audio/mp4; codecs="mp4a.40.2"';
+  const Source=window.MediaSource || window.ManagedMediaSource;
   try {
-    if(file && file.endsWith('.bin')) {
-      const response=await fetch(file);
-      if(!response.ok) throw Error('Music unavailable');
-      const data=new Uint8Array(await response.arrayBuffer());
-      const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12)},key,data.slice(12));
-      track.src=URL.createObjectURL(new Blob([bytes],{type:'audio/mp4'}));
-    } else if(file) track.src=file;
-    tryStart();
+    const download=fetch(file);
+    let buffer, stream;
+    if(Source?.isTypeSupported(type)) {
+      stream=new Source();
+      track.disableRemotePlayback=true;
+      const ready=new Promise(resolve=>stream.addEventListener('sourceopen',resolve,{once:true}));
+      track.src=URL.createObjectURL(stream);
+      toggle.hidden=false;
+      tryStart();
+      await ready;
+      buffer=stream.addSourceBuffer(type);
+      stream.duration=209.786;
+    }
+    const response=await download;
+    if(!response.ok) throw Error('Music unavailable');
+    const chunks=[];
+    for await (const bytes of musicBlocks(response,key)) {
+      if(!buffer) chunks.push(bytes);
+      else await new Promise((resolve,reject)=>{
+        // SourceBuffer only accepts a new append after the previous update.
+        buffer.onupdateend=resolve;
+        buffer.onerror=reject;
+        buffer.appendBuffer(bytes);
+      });
+    }
+    if(stream) stream.endOfStream();
+    else {
+      track.src=URL.createObjectURL(new Blob(chunks,{type:'audio/mp4'}));
+      tryStart();
+    }
   } catch {
-    retryMusic=()=>prepareMusic(file,key);
+    retryMusic=()=>{ startPending=true; prepareMusic(file,key); };
     notify('音乐加载失败，点右上角重试');
   }
   toggle.hidden=false;
